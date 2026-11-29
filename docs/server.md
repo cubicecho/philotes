@@ -90,8 +90,8 @@ stamps it from the request. Ownership is therefore unstatable rather than
 merely overwritten.
 
 **`exclude`** drops better-auth's tables (`sessions`, `accounts`,
-`verifications`, `apikeys`) and the server's own `oidc_settings`, which holds a
-client secret, from the schema entirely: not readable, not filterable. **`features`** removes the generated `users` mutations, since
+`verifications`, `apikeys`) and the server's own `sso_providers` and
+`oidc_settings`, which hold client secrets, from the schema entirely: not readable, not filterable. **`features`** removes the generated `users` mutations, since
 accounts belong to the auth flow, and keeps nested writes off, since they
 would bypass the child table's hooks.
 
@@ -334,44 +334,63 @@ on the person who was merged away.
 
 ## OIDC Sign-in
 
-One OpenID Connect provider per instance, under better-auth's provider id
-`oidc`, through its `genericOAuth` plugin (PKCE, state and nonce are
-better-auth's). It comes from one of two places, and `effectiveOidc` in
-`sso/settings.ts` is the only code that decides which:
+OpenID Connect providers are `@better-auth/sso` rows in `sso_providers`, kept by
+`@cubicecho/better-auth-oidc-pairing` (`oidcPairingPlugins` in
+`auth/better-auth.ts`). There are two kinds, side by side:
 
-1. `OIDC_ISSUER` + `OIDC_CLIENT_ID` in the environment. It wins, and the app
-   cannot change it.
-2. A pairing: the `oidc_settings` row, written when someone pastes a provider's
-   setup URL (`<issuer>#setup=<initial access token>&name=<name>`).
-   `sso/pairing.ts` checks the discovery document names the same issuer before
-   the token goes anywhere, registers at its `registration_endpoint`
-   (RFC 7591), and keeps the client. `unpairSso` deletes it there (RFC 7592) and
-   forgets the row whatever the provider answers.
+1. **The environment's**: `OIDC_ISSUER`, `OIDC_CLIENT_ID` and
+   `OIDC_CLIENT_SECRET` (required: sso has no public clients), passed as the
+   plugin's `pinned` provider under the id `oidc`. It is written at every boot,
+   listed as `ENV`, and cannot be unpaired from the app. `pinned: null` removes
+   one written before, so **only the instance `index.ts` builds passes
+   `pinned`**; any other instance leaves it out, and in tests every instance on
+   one database passes the same.
+2. **Paired ones**, up to `AUTH_DEFAULTS.oidcMaxProviders`: someone pastes a
+   provider's setup URL (`<issuer>#setup=<initial access token>&name=<name>`),
+   the plugin checks the discovery document names the same issuer before the
+   token goes anywhere, registers at its `registration_endpoint` (RFC 7591) and
+   keeps the client as a row. `unpairSso(providerId)` deletes it there
+   (RFC 7592) and forgets the row whatever the provider answers.
 
-better-auth fixes its plugins at creation, so pairing builds a new instance.
-`AuthHost` (`auth/auth-host.ts`) holds the current one; the GraphQL context,
-CardDAV, `/ical` and `/avatars` all ask `authHost.current()` per request. The
-host passes one session store to every instance it builds, so with
-`SESSION_STORE=memory` a rebuild signs nobody out.
+A pairing is a row the plugin reads per sign-in, so the better-auth instance is
+built once, at boot, and never rebuilt. Building it reads nothing, so
+`index.ts` calls `auth.api.listOidcProviders` once to make a bad table fail the
+boot. Before that, `sso/migrate.ts` moves a pairing kept the old way in
+`oidc_settings` to a provider row, after moving its client to the new callback
+at the provider (RFC 7592). A provider that refuses, or a pairing with no client
+secret, is dropped and the log says to pair again; one that can't be reached
+keeps the row for the next start. `oidc_settings` is read by nothing else.
 
-**Who may pair** (`sso/resolvers.ts`): anyone while there are no users, so the
-person installing it can set sign-in up from the login page; only the admin
-after. `users.isAdmin` is set by `claimFirstAdmin` in better-auth's
-`databaseHooks.user.create`, which every way of making an account goes through;
-the migration made the oldest existing user admin. Refusals are `FORBIDDEN`,
-pairing twice is `CONFLICT`, and a provider's refusal is `BAD_USER_INPUT` (or
-`TOO_MANY_REQUESTS`) with `extensions.reason` from `PairingFailure`.
+**Who may pair** is `mayChangeSignIn` (`auth/admin.ts`), the plugin's
+`canPair`: the admin at any time; while there are no users, anyone, but only
+within `AUTH_DEFAULTS.ssoSetupWindowMinutes` of the server starting (the setup
+window, opened from the `startedAt` `index.ts` captures before it waits for
+Postgres). `users.isAdmin` is set by `claimFirstAdmin` in better-auth's
+`databaseHooks.user.create`, which every way of making an account goes through.
+`sso/resolvers.ts` maps the plugin's codes onto `ErrorCode` with the code as
+`extensions.reason`: `NOT_ALLOWED_TO_PAIR` is `FORBIDDEN` (reason
+`SETUP_WINDOW_CLOSED` when there are no users), `SET_BY_ENVIRONMENT` is
+`FORBIDDEN`, `ALREADY_PAIRED` and `TOO_MANY_PROVIDERS` are `CONFLICT`,
+`NO_SUCH_PROVIDER` is `NOT_FOUND`, `RATE_LIMITED` is `TOO_MANY_REQUESTS`, and
+the other pairing failures are `BAD_USER_INPUT`.
+
+**Names:** the plugin names a new account `name`, then `preferred_username`,
+then the address's local part. A `user.create.before` hook that fills in a
+blank name would get there first, so one added later must leave a blank name
+alone on `/sso/` paths.
 
 **The browser legs** (`http/sso.ts`) are the only better-auth routes served over
-HTTP: `GET /sso/oidc` starts (`signInSocial`, with its state cookie), and
-`GET /api/auth/callback/oidc` is better-auth's callback. The callback's session
-cookie is dropped; the browser lands on the app's `/auth/sso?token=…` with a
-one-time token, and `verifyOneTimeToken` swaps it for a bearer session. A spent
-or expired token is `BAD_USER_INPUT`, never `UNAUTHENTICATED`.
+HTTP, both handed to `auth.handler`: `GET /api/auth/oidc-pairing/sign-in/<id>`
+starts, and `GET /api/auth/sso/callback/<id>` is sso's callback. The browser
+lands on the app's `/auth/sso?token=…` with a one-time token, and
+`verifyOneTimeToken` (the plugin's `verifyOidcSignIn`) swaps it for a bearer
+session. A spent or expired token is `BAD_USER_INPUT`, never `UNAUTHENTICATED`.
 
-`SERVER_URL` is where those routes live, and the redirect URI is
-`<SERVER_URL>/api/auth/callback/oidc`. It defaults to `APP_URL` in production
-and `http://localhost:PORT` in development, where the app is on the Expo port.
+`SERVER_URL` is where those routes live and better-auth's base URL, so a
+provider's redirect URI is `<SERVER_URL>/api/auth/sso/callback/<id>`; the
+environment's is `oidcRedirectUri()`, which the boot log prints. It defaults to
+`APP_URL` in production and `http://localhost:PORT` in development, where the
+app is on the Expo port.
 
 ## Error Handling
 

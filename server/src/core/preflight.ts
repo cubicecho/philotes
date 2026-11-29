@@ -79,3 +79,11 @@ const isKnownClientAuth = (OIDC_CLIENT_AUTH_METHODS as readonly string[]).includ
 if (oidcClientAuth !== '' && isKnownClientAuth === false) {
   fatal(`OIDC_CLIENT_AUTH must be one of ${OIDC_CLIENT_AUTH_METHODS.join(', ')}.`);
 }
+// @better-auth/sso has no public clients (PKCE alone, `none` token auth), so a provider without a secret
+// would only fail at the first sign-in.
+const oidcClientSecret = process.env.OIDC_CLIENT_SECRET?.trim() ?? '';
+if (oidcIssuer !== '' && oidcClientSecret === '') {
+  fatal(
+    'OIDC_ISSUER is set, so OIDC_CLIENT_SECRET is required: public clients are no longer supported. Register Philotes as a confidential client at your provider, or unset OIDC_ISSUER and pair a provider from the app.',
+  );
+}

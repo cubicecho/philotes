@@ -50,8 +50,8 @@ philotes/
 │       ├── core/            # config (env), defaults (tunables), wire, context, errors, validation
 │       ├── graphql/         # build-schema, tenancy, write-guards, operation-limits, handler
 │       ├── http/            # createApp, health, static files, shutdown, sso (the OIDC redirects)
-│       ├── auth/            # better-auth, auth-host, admin, sign-in resolvers, rate limit, email
-│       ├── sso/             # Pairing an OIDC provider from the app (Dynamic Client Registration)
+│       ├── auth/            # better-auth (with the OIDC pairing plugin), admin and the setup window, sign-in resolvers, rate limit, email
+│       ├── sso/             # The app's GraphQL over the OIDC pairing plugin (resolvers), and the boot move from oidc_settings (migrate)
 │       ├── <domain>/        # persons, notes, tasks, …: input.ts, hooks.ts, resolvers.ts
 │       └── __tests__/       # Server tests
 ├── db/                      # Database layer (Drizzle ORM on Postgres)
@@ -299,13 +299,34 @@ Do not hand-format — run `npm run check:biome`. The settings, from `biome.json
   `useAllRows`
 - To add custom mutations/queries, extend the generated schema (see
   [`docs/server.md`](docs/server.md) for the extension pattern)
-- **OIDC sign-in** comes from `OIDC_ISSUER` in the environment, which wins and
-  is read-only from the app, or from a provider paired by pasting its setup URL
-  (`sso/`). Anyone may pair while nobody has signed up, and only the admin after;
-  the first account is the admin. Pairing rebuilds better-auth through
-  `AuthHost`, so everything that needs auth asks `authHost.current()` per
-  request and never holds an instance from boot. The callback (`http/sso.ts`)
-  hands the app a one-time token that `/auth/sso` swaps for a bearer session
+- **OIDC sign-in** is `@better-auth/sso` with `@cubicecho/better-auth-oidc-pairing`
+  (`oidcPairingPlugins` in `auth/better-auth.ts`). Providers are `sso_providers`
+  rows: the environment's (`OIDC_ISSUER`, `OIDC_CLIENT_ID` and a required
+  `OIDC_CLIENT_SECRET`, passed as `pinned` under the id `oidc`, listed as `ENV`
+  and never unpaired from the app) beside up to `AUTH_DEFAULTS.oidcMaxProviders`
+  paired from setup URLs (`sso/resolvers.ts`). Rules that are easy to break:
+  - **The instance is built once, at boot, and never rebuilt.** A pairing is a
+    row the plugin reads per sign-in. `index.ts` calls
+    `auth.api.listOidcProviders` once so a bad table fails the boot.
+  - **Only `index.ts` passes `pinned`** (the provider, or `null` when unset,
+    which deletes a row written before). Any other instance leaves it out, and
+    in tests every instance on one database passes the same.
+  - **Who may pair is `mayChangeSignIn` (`auth/admin.ts`)**: the admin at any
+    time; while nobody has signed up, anyone, but only within
+    `AUTH_DEFAULTS.ssoSetupWindowMinutes` of the `startedAt` `index.ts`
+    captures before it waits for Postgres. The first account is the admin.
+  - **The redirect URI is `<SERVER_URL>/api/auth/sso/callback/<id>`**
+    (`oidcRedirectUri()` for the environment's, printed at boot). Sign-in
+    starts at `/api/auth/oidc-pairing/sign-in/<id>` and ends on `/auth/sso`
+    with a one-time token, which `verifyOneTimeToken` swaps for a bearer
+    session. `authConfig.ssoProviders[].signInPath` is on the server's origin,
+    so the app puts `apiUrl()` in front.
+  - **`sso_providers` and `oidc_settings` hold client secrets**: both are in
+    `SERVER_TABLES`, out of the GraphQL schema. `oidc_settings` is read only by
+    the boot move (`sso/migrate.ts`) and is dropped in a later release.
+  - **Names** come from the plugin (`name`, `preferred_username`, the local
+    part). A `user.create.before` hook that fills in a blank name must leave
+    `/sso/` paths alone, or the provider's username is lost
 - Server runs on port **3000**; the web app reaches it via `EXPO_PUBLIC_API_URL`,
   a device via the address typed at sign-in. Both go through `@/lib/api-url`
 - See [`docs/server.md`](docs/server.md) and [`docs/graphql.md`](docs/graphql.md)

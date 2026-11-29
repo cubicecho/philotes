@@ -3,11 +3,16 @@ import { Link, useLocalSearchParams, useRouter } from 'expo-router';
 import { type ReactNode, useState } from 'react';
 import { Platform, Text, View } from 'react-native';
 import { graphql } from '@/__generated__/gql';
-import { SsoSource } from '@/__generated__/graphql';
 import { useAppForm } from '@/components/app-form';
 import { CenteredCardLayout } from '@/components/centered-card-layout';
 import { LoadError } from '@/components/load-state';
-import { PairSsoForm, SSO_SETUP } from '@/components/settings/sign-in-card';
+import {
+  hasRoomForProvider,
+  PairSsoForm,
+  SSO_SETUP,
+  type SsoSetup,
+  setupWindowEnd,
+} from '@/components/settings/sign-in-card';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Form } from '@/components/ui/form';
@@ -23,9 +28,10 @@ const AUTH_CONFIG = graphql(`
     authConfig {
       secureLocalNet
       magicLink
-      sso {
+      ssoProviders {
+        providerId
         name
-        signInUrl
+        signInPath
       }
     }
   }
@@ -81,35 +87,48 @@ const OTHER_MODE: Record<Mode, Mode> = {
 
 const SIGN_IN_FAILED = 'Could not sign in. Try again.';
 
-/** What `?error=` says when the provider's button was followed after it was disconnected. */
-const SSO_OFF = 'sso_off';
-
 /**
- * Whether the provider's button is offered. Its sign-in ends on the web app's `/auth/sso`, which a device
+ * Whether the providers' buttons are offered. A sign-in ends on the web app's `/auth/sso`, which a device
  * build cannot be sent back to, so a device signs in another way.
  */
 const OFFERS_SSO = Platform.OS === 'web';
 
-/** The provider a sign-in form offers, and what a sign-in through it that came back here said. */
+/** An OIDC provider the sign-in page offers. */
+interface SsoProvider {
+  providerId: string;
+  name: string;
+  /** Where its button goes, on the server's origin. */
+  signInPath: string;
+}
+
+/** The providers a sign-in form offers, and what a sign-in through one that came back here said. */
 interface SsoProps {
-  /** The provider, or null for none. */
-  sso: { name: string; signInUrl: string } | null;
+  /** The providers, one button each. */
+  providers: readonly SsoProvider[];
   /** The `?error=` a failed provider sign-in came back with, if any. */
   ssoError?: string | undefined;
   /** The provider just paired from this page, to say so. */
   paired?: string | null | undefined;
+  /**
+   * When pairing from this page stopped being allowed, on an instance nobody has signed up to yet whose
+   * setup window has closed. Null otherwise.
+   */
+  setupClosedAt?: SsoSetup['setupWindowEndsAt'] | undefined;
 }
 
 /**
- * The provider's button, above a sign-in form, and what a provider sign-in that came back here said.
+ * The providers' buttons, above a sign-in form, and what a provider sign-in that came back here said.
  *
- * @param props.sso - The provider, or null for none.
+ * @param props.providers - The providers.
  * @param props.ssoError - The `?error=` a failed provider sign-in came back with.
  * @param props.paired - The provider just paired from this page.
+ * @param props.setupClosedAt - When the setup window closed, when it has on an instance with no accounts.
  * @param props.children - The form it sits above.
  */
-function WithSso({ sso, ssoError, paired, children }: SsoProps & { children: ReactNode }) {
-  const offered = OFFERS_SSO ? sso : null;
+function WithSso({ providers, ssoError, paired, setupClosedAt, children }: SsoProps & { children: ReactNode }) {
+  const offered = OFFERS_SSO ? providers : [];
+  // A failed sign-in does not say which provider it was; with one, it can only have been that one.
+  const [onlyProvider] = providers.length === 1 ? providers : [];
   return (
     <View className="gap-4">
       {paired ? (
@@ -119,23 +138,30 @@ function WithSso({ sso, ssoError, paired, children }: SsoProps & { children: Rea
           description="Sign in with it below. The first account to sign in runs this instance."
         />
       ) : null}
-      {ssoError === SSO_OFF ? (
+      {setupClosedAt ? (
         <Alert
           variant="warning"
-          title="That sign-in button is gone"
-          description="This instance no longer signs in through a provider. Sign in another way."
+          title="Sign-in can no longer be set up here"
+          description={`Providers could be paired on this page until ${setupWindowEnd(setupClosedAt)}, shortly after the server started. Restart the server to pair here again, or create an account (or sign in by link) and pair from Settings.`}
         />
-      ) : ssoError ? (
+      ) : null}
+      {ssoError ? (
         <Alert
           variant="destructive"
-          title={sso ? `Signing in with ${sso.name} didn't work` : "Signing in didn't work"}
+          title={onlyProvider ? `Signing in with ${onlyProvider.name} didn't work` : "Signing in didn't work"}
           description={`The provider answered ${ssoError}. Try again, or ask whoever runs this instance.`}
         />
       ) : null}
-      {offered ? (
+      {offered.length > 0 ? (
         <>
-          {/* An external link, so a full page load: the server sends the browser on to the provider. */}
-          <Button content={`Sign in with ${offered.name}`} linkSlot={<Link href={offered.signInUrl} />} />
+          {offered.map((provider) => (
+            // An external link, so a full page load: the server sends the browser on to the provider.
+            <Button
+              key={provider.providerId}
+              content={`Sign in with ${provider.name}`}
+              linkSlot={<Link href={`${apiUrl()}${provider.signInPath}`} />}
+            />
+          ))}
           <Text className="text-center text-foreground/60 text-sm">or</Text>
         </>
       ) : null}
@@ -435,13 +461,21 @@ interface SetUpProps {
  * @param props.onPaired - Called with the provider's name once it is paired.
  * @param props.onCancel - Goes back to signing in.
  */
-function SetUpSignIn({ onPaired, onCancel }: { onPaired: (name: string) => void; onCancel: () => void }) {
+function SetUpSignIn({
+  endsAt,
+  onPaired,
+  onCancel,
+}: {
+  endsAt: SsoSetup['setupWindowEndsAt'] | undefined;
+  onPaired: (name: string) => void;
+  onCancel: () => void;
+}) {
   return (
     <CenteredCardLayout
       className="bg-background"
       level={1}
       title="Set up sign-in"
-      description="Pair Philotes with an OpenID Connect provider, such as heautou, and its button joins the sign-in page. Paste the setup URL its admin made for Philotes."
+      description={`Pair Philotes with an OpenID Connect provider, such as heautou, and its button joins the sign-in page. Paste the setup URL its admin made for Philotes. This page can pair providers until ${setupWindowEnd(endsAt)}; after that, the admin pairs them from Settings.`}
       contentSlot={<PairSsoForm onPaired={onPaired} />}
       footerActionsSlot={<Button variant="outline" content="Back to sign in" onPress={onCancel} />}
     />
@@ -457,8 +491,13 @@ export default function LoginPage() {
   const { data, error, refetch } = useQuery(AUTH_CONFIG, { skip: isChoosingServer });
   const setup = useQuery(SSO_SETUP, { skip: isChoosingServer || OFFERS_SSO === false }).data?.ssoSetup;
   const onChangeServer = CAN_CHOOSE_SERVER ? () => setIsChoosingServer(true) : undefined;
-  // A new instance, nobody signed up and no provider yet: whoever installed it may pair one from here.
-  const offersSetUp = setup?.canPair === true && setup.source === SsoSource.None;
+  // Set only while nobody has signed up: the setup window's end.
+  const windowEndsAt = setup?.setupWindowEndsAt ?? null;
+  const unclaimed = windowEndsAt !== null;
+  // A new instance, nobody signed up yet, and the setup window open: whoever installed it may pair from here.
+  const offersSetUp = unclaimed && setup?.canPair === true && hasRoomForProvider(setup);
+  // With nobody signed up, a caller turned away from pairing is one who came after the window closed.
+  const setupClosedAt = unclaimed && setup?.canPair === false ? windowEndsAt : null;
 
   if (isChoosingServer) {
     return <ServerAddressForm onSaved={() => setIsChoosingServer(false)} />;
@@ -466,6 +505,7 @@ export default function LoginPage() {
   if (isSettingUp && offersSetUp) {
     return (
       <SetUpSignIn
+        endsAt={windowEndsAt}
         onPaired={(name) => {
           setPaired(name);
           setIsSettingUp(false);
@@ -490,7 +530,7 @@ export default function LoginPage() {
       </View>
     );
   }
-  const sso: SsoProps = { sso: data.authConfig.sso ?? null, ssoError, paired };
+  const sso: SsoProps = { providers: data.authConfig.ssoProviders, ssoError, paired, setupClosedAt };
   const setUpSlot = offersSetUp ? (
     <Button variant="outline" content="Set up sign-in" onPress={() => setIsSettingUp(true)} />
   ) : null;

@@ -78,6 +78,7 @@ Nineteen tables, plus `api_keys`:
 | `relationship_types` | `models/relationship-types.ts` | `user_id` |
 | `tasks` | `models/tasks.ts` | `user_id` |
 | `api_keys` | `api-keys.ts` | `user_id` |
+| `sso_providers` | `models/sso-providers.ts` | none: the instance's |
 | `oidc_settings` | `models/oidc-settings.ts` | none: the instance's |
 
 `interactions.source` says where an interaction came from (`manual`, the
@@ -87,11 +88,15 @@ person_id)` keeps a logged event from being written twice for a person; a
 typed-in row's `external_id` is null, so it never collides. `direction` and
 `duration_seconds` are null when nobody said.
 
-`oidc_settings` is the OIDC provider the instance was paired with: one row or
-none (a check constraint pins its `id`), written only by the server. It holds a
-client secret and a registration access token, so it is excluded from the
-GraphQL schema. `users.is_admin` marks the account that may change it; the
-first account to be created gets it (see [`server.md`](server.md#oidc-sign-in)).
+`sso_providers` holds the OIDC providers people sign in with, in
+`@better-auth/sso`'s shape plus the pairing plugin's columns (`name`, `source`,
+the RFC 7592 registration credentials). Rows are written only by the plugin and
+the boot move, with no `user_id`. `oidc_settings` is where a pairing was kept
+before: one row or none, read only by the boot move (`server/src/sso/migrate.ts`),
+and dropped in a later release. Both hold client secrets, so both are excluded
+from the GraphQL schema. `users.is_admin` marks the account that may change
+them; the first account to be created gets it (see
+[`server.md`](server.md#oidc-sign-in)).
 
 `api_keys` lives outside `models/` deliberately: it is not part of the
 generated GraphQL schema, and is reached only through the hand-written API-key

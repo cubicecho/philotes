@@ -14,6 +14,7 @@ export * from './person-tombstones.ts';
 export * from './persons.ts';
 export * from './relationship-types.ts';
 export * from './sessions.ts';
+export * from './sso-providers.ts';
 export * from './tasks.ts';
 export * from './users.ts';
 export * from './verifications.ts';
