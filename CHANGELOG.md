@@ -1,3 +1,18 @@
+# [6.0.0](https://github.com/cubicecho/philotes/compare/v5.11.1...v6.0.0) (2026-11-29)
+
+* feat!: sign in through providers kept by the OIDC pairing plugin ([1a75ced](https://github.com/cubicecho/philotes/commit/1a75ceda2812e82a5679761d3b6efc14d664a3cf))
+
+### BREAKING CHANGES
+
+* the redirect URI of the provider set by OIDC_ISSUER is
+  now <SERVER_URL>/api/auth/sso/callback/oidc instead of
+  <SERVER_URL>/api/auth/callback/oidc. Register the new one at the
+  provider; the old one no longer answers, and an alias cannot help,
+  because sso sends the new URI as redirect_uri. OIDC_CLIENT_SECRET is
+  now required with OIDC_ISSUER: public clients are no longer supported,
+  preflight refuses to start without one, and a pairing kept with no
+  client secret is dropped at boot and has to be paired again.
+
 ## [5.11.1](https://github.com/cubicecho/philotes/compare/v5.11.0...v5.11.1) (2026-11-09)
 
 
