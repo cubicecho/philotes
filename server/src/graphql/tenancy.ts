@@ -83,8 +83,8 @@ export const contextValues: NonNullable<BuildSchemaConfig['contextValues']> = {
 /** better-auth's tables: sessions, credentials, one-time tokens and API key hashes. */
 export const AUTH_TABLES = ['sessions', 'accounts', 'verifications', 'apikeys'] as const;
 
-/** Tables only the server reads: the OIDC pairing holds a client secret and a registration token. */
-export const SERVER_TABLES = ['oidcSettings'] as const;
+/** Tables only the server reads: OIDC providers and the old pairing hold client secrets and registration tokens. */
+export const SERVER_TABLES = ['oidcSettings', 'ssoProviders'] as const;
 
 /** Auth and server tables never cross the API: not readable, not filterable, not reachable as a relation. */
 export const exclude: NonNullable<BuildSchemaConfig['exclude']> = {

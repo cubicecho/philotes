@@ -32,7 +32,12 @@ describe('preflight', () => {
   });
 
   it('passes a complete OIDC provider', () => {
-    const oidc = { OIDC_ISSUER: ISSUER, OIDC_CLIENT_ID: 'philotes', OIDC_CLIENT_AUTH: 'client_secret_post' };
+    const oidc = {
+      OIDC_ISSUER: ISSUER,
+      OIDC_CLIENT_ID: 'philotes',
+      OIDC_CLIENT_SECRET: 'secret',
+      OIDC_CLIENT_AUTH: 'client_secret_post',
+    };
     expect(runPreflight(oidc)).toEqual({ status: 0, stderr: '' });
   });
 
@@ -46,15 +51,27 @@ describe('preflight', () => {
   });
 
   it('refuses an issuer that is not a URL', () => {
-    const { status, stderr } = runPreflight({ OIDC_ISSUER: 'id.example.com', OIDC_CLIENT_ID: 'philotes' });
+    const { status, stderr } = runPreflight({
+      OIDC_ISSUER: 'id.example.com',
+      OIDC_CLIENT_ID: 'philotes',
+      OIDC_CLIENT_SECRET: 'secret',
+    });
     expect(status).toBe(1);
     expect(stderr).toContain('OIDC_ISSUER is not a URL');
+  });
+
+  // @better-auth/sso has no public clients, so a provider without a secret would fail only at sign-in.
+  it('refuses a provider without a client secret', () => {
+    const { status, stderr } = runPreflight({ OIDC_ISSUER: ISSUER, OIDC_CLIENT_ID: 'philotes' });
+    expect(status).toBe(1);
+    expect(stderr).toContain('OIDC_CLIENT_SECRET is required');
   });
 
   it('refuses a client auth method it does not know', () => {
     const { status, stderr } = runPreflight({
       OIDC_ISSUER: ISSUER,
       OIDC_CLIENT_ID: 'philotes',
+      OIDC_CLIENT_SECRET: 'secret',
       OIDC_CLIENT_AUTH: 'jwt',
     });
     expect(status).toBe(1);

@@ -25,6 +25,8 @@ export const BASIC_AUTH_SCHEME = 'Basic';
 export const MS_PER_SECOND = 1000;
 /** Seconds in a minute. */
 export const SECONDS_PER_MINUTE = 60;
+/** Milliseconds in a minute. */
+export const MS_PER_MINUTE = 60_000;
 /** Seconds in a day. */
 export const SECONDS_PER_DAY = 86_400;
 /** Milliseconds in a day. */

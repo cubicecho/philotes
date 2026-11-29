@@ -3,14 +3,14 @@ import { APIError } from 'better-auth/api';
 import { eq } from 'drizzle-orm';
 import { extendSchema, type GraphQLError, type GraphQLSchema, parse } from 'graphql';
 import { z } from 'zod';
-import { secureLocalNet, serverUrl } from '../core/config.ts';
+import { secureLocalNet } from '../core/config.ts';
 import type { Context } from '../core/context.ts';
 import { badInput, unauthenticated } from '../core/errors.ts';
 import { parseOrThrow } from '../core/validation.ts';
 import { HttpStatus } from '../core/wire.ts';
 import { objectType } from '../graphql/object-type.ts';
-import { SSO_START_PATH } from '../http/sso.ts';
-import { effectiveOidc } from '../sso/settings.ts';
+import { ssoSignInPath } from '../http/sso.ts';
+import { listProviders } from '../sso/resolvers.ts';
 import { sendsMagicLinks, sessionUserId } from './better-auth.ts';
 
 /** The flows a caller can be throttled on. Each has its own budget per address and per account. */
@@ -37,16 +37,18 @@ const AUTH_SDL = parse(`
     """The instance can email sign-in links."""
     magicLink: Boolean!
     password: Boolean!
-    """The OIDC provider to sign in with (OIDC_ISSUER, or the paired one), or null when there is none."""
-    sso: SsoProvider
+    """The OIDC providers to sign in with, one button each: OIDC_ISSUER's and the paired ones."""
+    ssoProviders: [SsoProvider!]!
   }
 
   """An OpenID Connect provider the sign-in page offers."""
   type SsoProvider {
+    """The provider's id: the last part of signInPath."""
+    providerId: String!
     """What the button calls it (OIDC_NAME, or the name in the setup URL)."""
     name: String!
-    """Where the button sends the browser. Absolute: in development the server is not the app's origin."""
-    signInUrl: String!
+    """Where the button sends the browser, on the server's origin: the app puts its API address in front."""
+    signInPath: String!
   }
 
   type AuthSession {
@@ -200,15 +202,19 @@ export function applyAuthExtension(schema: GraphQLSchema): GraphQLSchema {
    * @param _args - Unused.
    * @param ctx - Request context.
    * @returns `secureLocalNet` as configured, `magicLink` when the instance can email links, `password`
-   * as true, always, and `sso` when there is a provider to sign in with.
+   * as true, always, and `ssoProviders`, the providers there are to sign in with.
    */
   queries.authConfig.resolve = async (_parent: unknown, _args: unknown, ctx: Context) => {
-    const { config: oidc } = await effectiveOidc(ctx.db);
+    const { providers } = await listProviders(ctx);
     return {
       secureLocalNet: secureLocalNet(),
       magicLink: sendsMagicLinks(ctx.auth),
       password: true,
-      sso: oidc === null ? null : { name: oidc.name, signInUrl: `${serverUrl()}${SSO_START_PATH}` },
+      ssoProviders: providers.map(({ providerId, name }) => ({
+        providerId,
+        name,
+        signInPath: ssoSignInPath(providerId),
+      })),
     };
   };
 
@@ -350,14 +356,14 @@ export function applyAuthExtension(schema: GraphQLSchema): GraphQLSchema {
    */
   mutations.verifyOneTimeToken.resolve = async (_parent: unknown, args: { token: string }, ctx: Context) => {
     throttle(ctx, AuthFlow.VerifyOneTimeToken);
-    let result: Awaited<ReturnType<typeof ctx.auth.api.verifyOneTimeToken>>;
+    let result: Awaited<ReturnType<typeof ctx.auth.api.verifyOidcSignIn>>;
     try {
-      result = await ctx.auth.api.verifyOneTimeToken({ body: { token: args.token }, headers: new Headers() });
+      result = await ctx.auth.api.verifyOidcSignIn({ body: { token: args.token }, headers: new Headers() });
     } catch {
       // Spent, expired and made-up tokens all mean the sign-in has to be started again.
       throw badInput(BAD_SSO_TOKEN);
     }
-    return { token: result.session.token, user: await signedInUser(ctx, result.user.id) };
+    return { token: result.token, user: await signedInUser(ctx, result.userId) };
   };
 
   /**

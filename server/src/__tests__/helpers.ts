@@ -1,4 +1,5 @@
 import type { Server } from 'node:http';
+import type { PinnedProvider } from '@cubicecho/better-auth-oidc-pairing';
 import { USER_DEFAULTS } from '@cubicecho/philotes-db/defaults';
 import { withNormalizedValue } from '@cubicecho/philotes-db/normalize';
 import { relations } from '@cubicecho/philotes-db/relations';
@@ -9,10 +10,8 @@ import { getTableName, is, sql, Table } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/pglite';
 import { type ExecutionResult, type GraphQLError, graphql } from 'graphql';
 import { expect } from 'vitest';
-import { type AuthHost, fixedAuthHost } from '../auth/auth-host.ts';
 import { type Auth, createAuth, type MagicLink } from '../auth/better-auth.ts';
 import { createRateLimiter, type RateLimiter } from '../auth/rate-limit.ts';
-import type { OidcConfig } from '../core/config.ts';
 import type { Context } from '../core/context.ts';
 import type { ErrorCode } from '../core/errors.ts';
 import { createSchema } from '../graphql/build-schema.ts';
@@ -44,12 +43,6 @@ export interface TestClientDeps {
    * @defaultValue `createTestAuth(db).auth`
    */
   auth?: Auth;
-  /**
-   * Hands out the auth instance per operation. Pass a real one to see pairing rebuild it.
-   *
-   * @defaultValue `fixedAuthHost(auth)`
-   */
-  authHost?: AuthHost;
   /**
    * The sign-in rate limiter.
    *
@@ -116,18 +109,40 @@ export async function closeTestDb(db: TestDb): Promise<void> {
   await db.$client.close();
 }
 
+/** What a test may change about its auth instance. */
+export interface TestAuthOptions {
+  /**
+   * When the server started, which opens the setup window. Pass one long enough ago to play an instance
+   * whose window has closed.
+   *
+   * @defaultValue now
+   */
+  startedAt?: Date;
+  /**
+   * The environment's OIDC provider. Every instance on one database must pass the same, since each writes
+   * or removes the provider's row.
+   *
+   * @defaultValue left out: the environment's row is not touched
+   */
+  pinned?: PinnedProvider | null;
+}
+
 /**
  * Builds an auth instance that captures magic links where production would email them.
  *
  * @param db - The test database.
- * @param [oidc] - An OIDC provider to sign in with. None by default, whatever the environment says.
+ * @param [options] - What to change.
  * @returns The auth instance, and the links it was asked to deliver, oldest first.
  */
-export function createTestAuth(db: TestDb, oidc: OidcConfig | null = null): { auth: Auth; links: MagicLink[] } {
+export function createTestAuth(
+  db: TestDb,
+  { startedAt, pinned }: TestAuthOptions = {},
+): { auth: Auth; links: MagicLink[] } {
   const links: MagicLink[] = [];
   const auth = createAuth(db, {
     secret: TEST_SECRET,
-    oidc,
+    startedAt,
+    ...(pinned === undefined ? {} : { pinned }),
     sendMagicLink: async (link) => {
       links.push(link);
     },
@@ -205,14 +220,12 @@ export async function createContactInfo(
  */
 export function createClient(db: TestDb, userId: string | null, deps: TestClientDeps = {}): TestClient {
   const { schema } = createSchema(db);
-  const authHost = deps.authHost ?? fixedAuthHost(deps.auth ?? createTestAuth(db).auth);
+  const auth = deps.auth ?? createTestAuth(db).auth;
   const limiter = deps.limiter ?? createRateLimiter();
   const run: TestClient['run'] = (source, variableValues = {}) => {
-    // Per run, as the handler does per request: a pairing may have rebuilt it since the last one.
     const contextValue: Context = {
       db,
-      auth: authHost.current(),
-      authHost,
+      auth,
       limiter,
       ip: deps.ip ?? TEST_IP,
       userId,

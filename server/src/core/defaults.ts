@@ -94,10 +94,17 @@ export interface AuthSettings {
   oneTimeTokenTtlMinutes: number;
   /** What the login page's OIDC button calls the provider. `OIDC_NAME` overrides it. */
   oidcName: string;
-  /** How a confidential OIDC client sends its secret. `OIDC_CLIENT_AUTH` overrides it. */
+  /** How the environment's OIDC client sends its secret. `OIDC_CLIENT_AUTH` overrides it. */
   oidcClientAuth: 'client_secret_basic' | 'client_secret_post';
   /** How long pairing waits on the provider before calling it unreachable. */
   oidcPairingTimeoutMs: number;
+  /** How many OIDC providers may be paired at once, beside the environment's. */
+  oidcMaxProviders: number;
+  /**
+   * How long after the server starts a provider may be paired from the login page while nobody has an
+   * account. Past it, a restart opens it again; the admin may pair from Settings at any time.
+   */
+  ssoSetupWindowMinutes: number;
 }
 
 /** The sign-in and credential settings as shipped. */
@@ -111,6 +118,8 @@ export const AUTH_DEFAULTS: Readonly<AuthSettings> = Object.freeze({
   // The default the OIDC spec names.
   oidcClientAuth: 'client_secret_basic',
   oidcPairingTimeoutMs: 10_000,
+  oidcMaxProviders: 5,
+  ssoSetupWindowMinutes: 15,
 });
 
 /** How API keys are shown. */

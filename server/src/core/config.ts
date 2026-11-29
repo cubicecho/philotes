@@ -241,19 +241,22 @@ const VERSION = readVersion();
  */
 export const version = (): string => VERSION;
 
-/** The id the OIDC provider is registered under in better-auth, and so the last part of its callback path. */
+/**
+ * The id the environment's OIDC provider is kept under, and so the last part of its callback path. The
+ * pairing plugin's own default (`pinnedProviderId`), named here because the redirect URI is built from it.
+ */
 export const OIDC_PROVIDER_ID = 'oidc';
 /** The `OIDC_CLIENT_AUTH` values a provider can expect. */
 export const OIDC_CLIENT_AUTH_METHODS = ['client_secret_basic', 'client_secret_post'] as const;
 
-/** An OpenID Connect provider to sign in with: heautou, Keycloak, Authentik, … */
+/** The OpenID Connect provider set in the environment: heautou, Keycloak, Authentik, … */
 export interface OidcConfig {
   /** The issuer URL, no trailing slash. Its discovery document is `/.well-known/openid-configuration` under it. */
   issuer: string;
   clientId: string;
-  /** Unset for a public client, which proves itself with PKCE alone. */
-  clientSecret: string | undefined;
-  /** How a confidential client sends its secret. The provider must expect the same. */
+  /** Required: `@better-auth/sso` has no public clients. preflight.ts refuses `OIDC_ISSUER` without it. */
+  clientSecret: string;
+  /** How the client sends its secret. The provider must expect the same. */
   clientAuth: AuthSettings['oidcClientAuth'];
   /** What the login page's button calls the provider. */
   name: string;
@@ -261,9 +264,11 @@ export interface OidcConfig {
 
 /**
  * Reads the OIDC provider set in the environment. preflight.ts refuses one of `OIDC_ISSUER` and
- * `OIDC_CLIENT_ID` without the other, and an `OIDC_CLIENT_AUTH` it does not know.
+ * `OIDC_CLIENT_ID` without the other, `OIDC_ISSUER` without `OIDC_CLIENT_SECRET`, and an
+ * `OIDC_CLIENT_AUTH` it does not know.
  *
- * @returns The provider when `OIDC_ISSUER` and `OIDC_CLIENT_ID` are both set, otherwise null.
+ * @returns The provider when `OIDC_ISSUER` and `OIDC_CLIENT_ID` are both set, otherwise null. It is passed
+ *   to the pairing plugin as its `pinned` provider.
  */
 export function oidcConfig(): OidcConfig | null {
   const issuer = process.env.OIDC_ISSUER?.trim();
@@ -275,17 +280,17 @@ export function oidcConfig(): OidcConfig | null {
   return {
     issuer: issuer.replace(/\/+$/, ''),
     clientId,
-    clientSecret: process.env.OIDC_CLIENT_SECRET?.trim() || undefined,
+    clientSecret: process.env.OIDC_CLIENT_SECRET?.trim() ?? '',
     clientAuth: clientAuth === 'client_secret_post' ? clientAuth : AUTH_DEFAULTS.oidcClientAuth,
     name: process.env.OIDC_NAME?.trim() || AUTH_DEFAULTS.oidcName,
   };
 }
 
 /**
- * Names the address to register with the OIDC provider as this client's redirect URI.
+ * Names the address to register with the environment's OIDC provider as this client's redirect URI.
  *
- * @returns better-auth's callback for the provider, under `serverUrl()`.
+ * @returns `@better-auth/sso`'s callback for the provider, under `serverUrl()`.
  */
 export function oidcRedirectUri(): string {
-  return `${serverUrl()}/api/auth/callback/${OIDC_PROVIDER_ID}`;
+  return `${serverUrl()}/api/auth/sso/callback/${OIDC_PROVIDER_ID}`;
 }

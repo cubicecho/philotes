@@ -1,30 +1,32 @@
 import { apiKey } from '@better-auth/api-key';
+import { oidcPairingPlugins, type PinnedProvider } from '@cubicecho/better-auth-oidc-pairing';
 import type { DB } from '@cubicecho/philotes-db';
-import { accounts, apikeys, sessions, users, verifications } from '@cubicecho/philotes-db/schema';
+import { accounts, apikeys, sessions, ssoProviders, users, verifications } from '@cubicecho/philotes-db/schema';
 import { betterAuth, type SecondaryStorage } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
-import { bearer, genericOAuth, magicLink, oneTimeToken } from 'better-auth/plugins';
-import {
-  appUrl,
-  authSecret,
-  OIDC_PROVIDER_ID,
-  type OidcConfig,
-  oidcConfig,
-  SESSION_STORE_MEMORY,
-  serverUrl,
-  sessionStore,
-  smtpConfigured,
-} from '../core/config.ts';
+import { bearer, magicLink } from 'better-auth/plugins';
+import { appUrl, authSecret, SESSION_STORE_MEMORY, serverUrl, sessionStore, smtpConfigured } from '../core/config.ts';
 import { API_KEY_DEFAULTS, AUTH_DEFAULTS } from '../core/defaults.ts';
 import { SECONDS_PER_MINUTE } from '../core/wire.ts';
-import { claimFirstAdmin } from './admin.ts';
+import { claimFirstAdmin, mayChangeSignIn, openSetupWindow } from './admin.ts';
 import { sendMagicLinkEmail } from './email.ts';
 import { memoryStorage } from './session-store.ts';
+
+// OIDC providers are @better-auth/sso rows, kept by @cubicecho/better-auth-oidc-pairing:
+// the environment's (OIDC_ISSUER, passed as `pinned`) and any paired from a setup URL.
+// A pairing is a row the plugin reads per sign-in, so the instance is built once, at
+// boot, and never rebuilt.
 
 /** What every API key starts with, so one is recognisable in a config file or a leak scan. */
 export const API_KEY_PREFIX = 'phlt_';
 /** better-auth's id for the magic-link plugin. */
 const MAGIC_LINK_PLUGIN_ID = 'magic-link';
+/** What Philotes asks providers to call it when it registers. */
+const CLIENT_NAME = 'Philotes';
+/** The app's page that spends the one-time token an OIDC sign-in ends with. */
+const SIGNED_IN_PATH = '/auth/sso';
+/** The login page, which reads `?error=` and says signing in failed. */
+const FAILED_PATH = '/login';
 
 /** What delivering one magic link is given. */
 export interface MagicLink {
@@ -49,14 +51,23 @@ export interface AuthOptions {
    */
   sendMagicLink?: (link: MagicLink) => Promise<void>;
   /**
-   * The OIDC provider to sign in with, or null for none.
+   * The provider set in the environment, or null for none, which removes one written before. Left out, the
+   * environment's provider row is not touched at all: only the instance `index.ts` builds passes it, so an
+   * instance built for anything else (a schema, a test) can never delete the real one's row. Every instance
+   * on one database must agree on it.
    *
-   * @defaultValue `oidcConfig()`, the environment's
+   * @defaultValue left out
    */
-  oidc?: OidcConfig | null;
+  pinned?: PinnedProvider | null;
   /**
-   * Where sessions are kept outside the database, or null for the database. An auth host passes one store to
-   * every instance it builds, so a rebuild signs nobody out.
+   * When the server started, which opens the setup window (auth/admin.ts). `index.ts` passes the time it
+   * captured at boot; a test passes one long ago to play an instance whose window has closed.
+   *
+   * @defaultValue now
+   */
+  startedAt?: Date;
+  /**
+   * Where sessions are kept outside the database, or null for the database.
    *
    * @defaultValue `defaultSessionStorage()`
    */
@@ -73,23 +84,26 @@ export function defaultSessionStorage(): SecondaryStorage | null {
 }
 
 /**
- * Builds the better-auth instance. Server code calls `auth.api.*`, and no REST routes are mounted.
+ * Builds the better-auth instance. Server code calls `auth.api.*`, and no REST routes are mounted
+ * but the two OIDC redirects (http/sso.ts).
  *
  * @param db - Database client.
  * @param [opts] - Test overrides.
- * @returns The auth instance.
+ * @returns The auth instance, with the setup window its pairing rule is checked against.
  */
 export function createAuth(
   db: DB,
   {
     secret = authSecret(),
     sendMagicLink,
-    oidc = oidcConfig(),
+    pinned,
+    startedAt = new Date(),
     sessionStorage = defaultSessionStorage(),
   }: AuthOptions = {},
 ) {
   const smtpDelivery = smtpConfigured() ? sendMagicLinkEmail : undefined;
   const deliver = sendMagicLink ?? smtpDelivery;
+  const setupWindow = openSetupWindow(startedAt);
   const magicLinkPlugins =
     deliver === undefined
       ? []
@@ -104,14 +118,21 @@ export function createAuth(
           }),
         ];
 
-  return betterAuth({
+  const auth = betterAuth({
     // The rc drizzle instance is keyed by relations, so the adapter can't discover tables itself.
     database: drizzleAdapter(db, {
       provider: 'pg',
-      schema: { user: users, session: sessions, account: accounts, verification: verifications, apikey: apikeys },
+      schema: {
+        user: users,
+        session: sessions,
+        account: accounts,
+        verification: verifications,
+        apikey: apikeys,
+        ssoProvider: ssoProviders,
+      },
     }),
     secret,
-    // The OIDC callback is served here (http/sso.ts), which in development is not the app's origin.
+    // The OIDC routes are served here (http/sso.ts), which in development is not the app's origin.
     baseURL: serverUrl(),
     // So a sign-in may finish on the app's pages when they are another origin.
     trustedOrigins: [new URL(appUrl()).origin],
@@ -121,24 +142,32 @@ export function createAuth(
     // Every way an account is made (a password, a link, SECURE_LOCAL_NET, OIDC) goes through
     // better-auth's adapter, so this is the one place the first one becomes the admin.
     databaseHooks: { user: { create: { after: async (user) => claimFirstAdmin(db, user.id) } } },
-    // An address the operator's own provider vouches for signs in to the account that has it,
-    // even one Philotes never checked itself (made with a password or under SECURE_LOCAL_NET).
-    ...(oidc ? { account: { accountLinking: { requireLocalEmailVerified: false } } } : {}),
     // Where an OIDC callback goes when it cannot tell where the sign-in came from:
     // the login page, which says so, rather than better-auth's own error page.
-    onAPIError: { errorURL: `${appUrl()}/login` },
+    onAPIError: { errorURL: `${appUrl()}${FAILED_PATH}` },
     plugins: [
       // bearer: mutations return the raw token, and clients send it back as `Authorization: Bearer`.
       bearer(),
-      // How an OIDC sign-in reaches the app: the callback mints one of these, and
-      // /auth/sso spends it over GraphQL. The session never rides in a URL or a cookie.
-      oneTimeToken({
-        expiresIn: AUTH_DEFAULTS.oneTimeTokenTtlMinutes,
-        storeToken: 'hashed',
-        disableClientRequest: true,
-        disableSetSessionCookie: true,
+      // OIDC providers: the environment's, and any paired from a setup URL in the app. A sign-in
+      // ends on /auth/sso with a one-time token, which the app spends over GraphQL
+      // (verifyOneTimeToken), so the session never rides in a URL or a cookie. An address a
+      // provider vouches for signs in to the account that has it, even one Philotes never checked
+      // itself (made with a password or under SECURE_LOCAL_NET): the plugin's default.
+      ...oidcPairingPlugins({
+        clientName: CLIENT_NAME,
+        canPair: ({ userId }) => mayChangeSignIn(db, userId, setupWindow),
+        // Only when the caller said: an instance that leaves it out must not touch the environment's row.
+        ...(pinned === undefined ? {} : { pinned }),
+        // Absolute: in development the app is not on this server's origin.
+        signedInURL: `${appUrl()}${SIGNED_IN_PATH}`,
+        errorURL: `${appUrl()}${FAILED_PATH}`,
+        settings: {
+          handOffTokenTtlMinutes: AUTH_DEFAULTS.oneTimeTokenTtlMinutes,
+          providerTimeoutMs: AUTH_DEFAULTS.oidcPairingTimeoutMs,
+          providerName: AUTH_DEFAULTS.oidcName,
+          maxPairedProviders: AUTH_DEFAULTS.oidcMaxProviders,
+        },
       }),
-      ...(oidc ? [oidcPlugin(oidc)] : []),
       ...magicLinkPlugins,
       apiKey({
         defaultPrefix: API_KEY_PREFIX,
@@ -146,53 +175,12 @@ export function createAuth(
       }),
     ],
   });
+  // The window travels with the instance whose `canPair` it decides, so what the login page is told
+  // about it (sso/resolvers.ts) can never be another window than the one pairing is checked against.
+  return Object.assign(auth, { setupWindow });
 }
-/** The better-auth instance `createAuth` builds. */
+/** The better-auth instance `createAuth` builds, plugins included, and its setup window. */
 export type Auth = ReturnType<typeof createAuth>;
-
-/**
- * The OIDC provider, through better-auth's generic OAuth plugin. Endpoints, keys and issuer come
- * from the discovery document, the id token is checked against them, and better-auth's own sign-in
- * and callback endpoints run the flow (state, PKCE, nonce).
- *
- * @param oidc - The provider.
- * @returns The plugin.
- */
-function oidcPlugin(oidc: OidcConfig) {
-  return genericOAuth({
-    config: [
-      {
-        providerId: OIDC_PROVIDER_ID,
-        name: oidc.name,
-        discoveryUrl: `${oidc.issuer}/.well-known/openid-configuration`,
-        requireIdTokenVerification: true,
-        clientId: oidc.clientId,
-        clientSecret: oidc.clientSecret,
-        tokenEndpointAuth: { method: oidc.clientSecret ? oidc.clientAuth : 'none' },
-        pkce: true,
-        scopes: ['openid', 'profile', 'email'],
-        // A provider may release only a username, or no name at all: fall back to the address's local part.
-        mapProfileToUser: (profile) => ({
-          name:
-            stringClaim(profile.name) ??
-            stringClaim(profile.preferred_username) ??
-            stringClaim(profile.email)?.split('@')[0] ??
-            '',
-        }),
-      },
-    ],
-  });
-}
-
-/**
- * Reads a claim that should be text.
- *
- * @param value - The claim as the provider sent it.
- * @returns The text, or undefined when it is missing, blank or not a string.
- */
-function stringClaim(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() !== '' ? value : undefined;
-}
 
 /**
  * Whether this instance emails sign-in links.

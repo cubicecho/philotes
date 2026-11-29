@@ -14,7 +14,8 @@ services:
       SESSION_STORE: ${SESSION_STORE:-memory}
       SMTP_URL: ${SMTP_URL:-}
       SMTP_FROM: ${SMTP_FROM:-}
-      # Or an OpenID Connect provider. Unset, one can be paired from the app instead.
+      # Or an OpenID Connect provider, with a client secret, offered beside any paired from the app.
+      # Register <SERVER_URL>/api/auth/sso/callback/oidc as its redirect URI.
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
